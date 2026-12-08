@@ -1,0 +1,547 @@
+"""Coração da ponte: liga os eventos do TikTok às conversas do Chatwoot.
+
+Fluxos:
+- DM chegando: SSE messages.upsert -> contato + conversa + mensagem no
+  Chatwoot (API pública). Imagem recebida vai como anexo.
+- Comentário chegando: poll a cada 5 min (notificações + varredura dos
+  vídeos recentes). Cada comentário vira uma conversa própria, com o link
+  do vídeo na primeira mensagem.
+- Resposta saindo: webhook message_created do Chatwoot -> envia no TikTok.
+  DM só aceita texto; resposta de comentário só aceita até 150 caracteres.
+
+Regras de segurança do fluxo:
+- mensagem só é marcada como entregue depois que o Chatwoot confirma;
+- na primeira varredura, comentários antigos são marcados como vistos sem
+  criar conversa (senão a primeira ligada inundaria o Chatwoot);
+- a ponte nunca envia nada que a agente não tenha digitado, e nunca toca
+  em curtir/seguir/postar.
+"""
+
+import logging
+import threading
+import time
+import uuid
+from collections import deque
+
+COMMENT_MAX_CHARS = 150
+STATUS_SOURCE_ID = "tiktok-status"
+
+_FRIENDLY_ERRORS = {
+    "request_pending": "a pessoa ainda não aceitou sua mensagem (só dá para mandar 1 mensagem até ela aceitar)",
+    "rate_limited": "o TikTok pediu para esperar um pouco (limite de ritmo)",
+    "logged_out": "a sessão do robô caiu — é preciso escanear o QR de novo na página de status",
+    "captcha": "o TikTok pediu verificação — veja a página de status da ponte",
+    "not_delivered": "o TikTok recusou a mensagem",
+    "not_found": "não achei essa conversa/comentário no TikTok (pode ter sido apagado)",
+    "changed": "o TikTok mudou a página e o robô quebrou — é preciso atualizar o TikSocket",
+}
+
+
+class BridgeService:
+    def __init__(self, config, store, tiktok, chatwoot):
+        self.config = config
+        self.store = store
+        self.tiktok = tiktok
+        self.chatwoot = chatwoot
+        self.log = logging.getLogger("ponte")
+        self.connection = "desconhecido"
+        self.last_error = ""
+        self.last_dm_at = None
+        self.last_comment_at = None
+        self.last_send_at = None
+        self.counters = {
+            "dm_recebida": 0,
+            "comentario_recebido": 0,
+            "enviada": 0,
+            "erro": 0,
+        }
+        self.recent_lines = deque(maxlen=100)
+        self.last_qr = None
+        self.last_prompt = None
+        self._stop = threading.Event()
+        self._my_username = None
+        self._disconnect_alert_sent = False
+        self._comments_bootstrapped = (
+            self.store.get_state("comments_bootstrapped") == "1"
+        )
+        self._block_words = [
+            word.strip().lower()
+            for word in (config.comment_block_words or "").split(",")
+            if word.strip()
+        ]
+
+    # -- utilidades -----------------------------------------------------
+
+    def note(self, message):
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}"
+        self.recent_lines.append(line)
+        self.log.info(message)
+
+    def stop(self):
+        self._stop.set()
+
+    @staticmethod
+    def _now():
+        return time.strftime("%Y-%m-%d %H:%M:%S")
+
+    def _friendly_error(self, exc):
+        code = getattr(exc, "code", "") or ""
+        if code in _FRIENDLY_ERRORS:
+            return _FRIENDLY_ERRORS[code]
+        text = str(exc)[:200]
+        return text or "erro desconhecido"
+
+    # -- escuta de DMs (SSE) --------------------------------------------
+
+    def sse_loop(self):
+        backoff = 5
+        while not self._stop.is_set():
+            try:
+                self.note("Conectando ao TikSocket (eventos)...")
+                for event, payload in self.tiktok.events():
+                    if self._stop.is_set():
+                        return
+                    backoff = 5
+                    self.handle_event(event, payload)
+                # O stream fechou sem erro: espera antes de reconectar.
+                self.note(f"Stream de eventos fechou; reconectando em {backoff}s")
+            except Exception as exc:  # noqa: BLE001 - reconectar sempre
+                self.last_error = f"eventos: {exc}"
+                self.note(f"Eventos do TikTok caíram ({exc}); tentando de novo em {backoff}s")
+            self._stop.wait(backoff)
+            backoff = min(backoff * 2, 60)
+
+    def handle_event(self, event, payload):
+        if event == "_connected":
+            self.connection = "aberto"
+            self.resync()
+            return
+        if event == "connection.update":
+            connection = (payload or {}).get("connection", "")
+            if connection == "open":
+                self.connection = "aberto"
+                self.last_error = ""
+                self._disconnect_alert_sent = False
+            elif connection == "close":
+                self.connection = "fechado"
+                self._disconnect_alert()
+            elif connection:
+                self.connection = str(connection)
+            return
+        if event == "qr":
+            self.connection = "qr"
+            self.note("TikTok pediu novo login por QR — veja a página de status")
+            return
+        if event == "qr.status":
+            return
+        if event == "verify":
+            self.connection = "verificacao"
+            self.last_prompt = payload if isinstance(payload, dict) else None
+            self.note("TikTok pediu verificação — veja a página de status")
+            return
+        if event == "messages.upsert":
+            chat = (payload or {}).get("chat") or {}
+            for message in (payload or {}).get("messages") or []:
+                self.handle_dm_message(chat, message)
+            return
+        # comments.upsert só existe para comentários feitos por nós mesmos.
+        # Comentários de outras pessoas chegam pelo poll de 5 min.
+
+    def resync(self):
+        """Depois de (re)conectar, busca o que chegou enquanto estava fora."""
+        try:
+            chats = self.tiktok.chats()
+        except Exception as exc:  # noqa: BLE001
+            self.note(f"Não consegui listar as conversas para sincronizar: {exc}")
+            return
+        if not isinstance(chats, list):
+            return
+        for chat in chats:
+            if not isinstance(chat, dict) or not chat.get("unread"):
+                continue
+            chat_id = chat.get("id")
+            if not chat_id:
+                continue
+            try:
+                messages = self.tiktok.messages(chat_id)
+            except Exception as exc:  # noqa: BLE001
+                self.note(f"Não consegui ler as mensagens de {chat_id}: {exc}")
+                continue
+            for message in messages or []:
+                self.handle_dm_message(chat, message)
+
+    # -- DM chegando ------------------------------------------------------
+
+    def handle_dm_message(self, chat, message):
+        if not isinstance(message, dict):
+            return
+        if message.get("from_me"):
+            return
+        msg_id = str(message.get("id") or message.get("server_id") or "")
+        if not msg_id:
+            return
+        if self.store.was_delivered("dm", msg_id):
+            return
+        chat_id = str(chat.get("id") or message.get("chat_id") or "")
+        if not chat_id:
+            return
+        kind = message.get("kind") or "text"
+        text = (message.get("text") or "").strip()
+        attachments = []
+        if kind == "image" and message.get("image"):
+            data = self._download_image(message.get("image"))
+            if data:
+                attachments.append(("imagem.jpg", "image/jpeg", data))
+            if not text:
+                text = "[imagem]"
+        elif kind == "sticker":
+            text = text or "[figurinha]"
+        elif kind == "video_share":
+            text = text or "[vídeo compartilhado]"
+        elif kind == "unsupported":
+            text = text or "[mensagem não suportada pelo robô]"
+        if not text and not attachments:
+            return
+        peer = chat.get("name") or "TikTok"
+        source_id = f"tiktok-chat-{chat_id}"
+        try:
+            self.chatwoot.ensure_contact(
+                source_id,
+                str(peer),
+                avatar_url=chat.get("avatar") or None,
+                custom_attributes={
+                    "tiktok_chat_id": chat_id,
+                    "tiktok_username": str(chat.get("name") or ""),
+                },
+            )
+            display_id = self.store.get_conversation(chat_id)
+            if not display_id:
+                display_id = self.chatwoot.ensure_conversation(
+                    source_id, {"tiktok_tipo": "dm", "tiktok_chat_id": chat_id}
+                )
+                if display_id:
+                    self.store.save_conversation(chat_id, source_id, display_id)
+            if not display_id:
+                self.note(f"Não consegui abrir a conversa no Chatwoot (chat {chat_id})")
+                return
+            created = self.chatwoot.create_message(
+                source_id,
+                display_id,
+                text,
+                echo_id=f"tiktok-dm-{msg_id}",
+                attachments=attachments or None,
+            )
+            chatwoot_id = created.get("id") if isinstance(created, dict) else None
+            self.store.mark_delivered("dm", msg_id, chatwoot_id)
+            self.counters["dm_recebida"] += 1
+            self.last_dm_at = self._now()
+            self.note(f"DM entregue no Chatwoot (chat {chat_id}, msg {msg_id})")
+        except Exception as exc:  # noqa: BLE001 - tenta de novo na próxima sincronização
+            self.counters["erro"] += 1
+            self.last_error = str(exc)
+            self.note(f"Falha ao entregar DM {msg_id}: {exc}")
+
+    def _download_image(self, url):
+        try:
+            return self.tiktok.download(url)
+        except Exception as exc:  # noqa: BLE001
+            self.note(f"Não consegui baixar a imagem da DM ({url}): {exc}")
+            return None
+
+    # -- comentários (poll de 5 min) --------------------------------------
+
+    def comment_loop(self):
+        while not self._stop.is_set():
+            try:
+                self.poll_comments()
+            except Exception as exc:  # noqa: BLE001
+                self.note(f"Falha no poll de comentários: {exc}")
+            self._stop.wait(self.config.comment_poll_seconds)
+
+    def poll_comments(self):
+        seen_posts = set()
+        try:
+            notices = self.tiktok.notifications(kind="comment", count=30)
+        except Exception as exc:  # noqa: BLE001
+            self.note(f"Não consegui ler as notificações de comentário: {exc}")
+            notices = []
+        if isinstance(notices, list):
+            for notice in notices:
+                if not isinstance(notice, dict):
+                    continue
+                post_id = notice.get("post_id")
+                if post_id:
+                    self._deliver_post_comments(post_id, None, seen_posts)
+        try:
+            username = self._my_username or self._fetch_my_username()
+            if username:
+                posts = self.tiktok.user_posts(username, limit=5)
+                if isinstance(posts, list):
+                    for post in posts:
+                        if not isinstance(post, dict):
+                            continue
+                        post_id = post.get("id")
+                        if post_id:
+                            self._deliver_post_comments(
+                                post_id, post.get("url"), seen_posts
+                            )
+        except Exception as exc:  # noqa: BLE001
+            self.note(f"Não consegui varrer os vídeos recentes: {exc}")
+        if not self._comments_bootstrapped:
+            self._comments_bootstrapped = True
+            self.store.set_state("comments_bootstrapped", "1")
+            self.note("Primeira varredura de comentários concluída (antigos ignorados)")
+
+    def _fetch_my_username(self):
+        try:
+            me = self.tiktok.me()
+        except Exception as exc:  # noqa: BLE001
+            self.note(f"Não consegui descobrir o usuário do TikTok: {exc}")
+            return None
+        profile = me.get("profile") if isinstance(me, dict) else None
+        username = profile.get("username") if isinstance(profile, dict) else None
+        if username:
+            self._my_username = username
+        return username
+
+    def _deliver_post_comments(self, post_id, post_url, seen_posts):
+        post_key = str(post_id)
+        if post_key in seen_posts:
+            return
+        seen_posts.add(post_key)
+        try:
+            comments = self.tiktok.post_comments(post_id, limit=50)
+        except Exception as exc:  # noqa: BLE001
+            self.note(f"Não consegui ler os comentários do vídeo {post_id}: {exc}")
+            return
+        if not isinstance(comments, list):
+            return
+        if post_url is None:
+            try:
+                post = self.tiktok.post(post_id)
+                if isinstance(post, dict):
+                    post_url = post.get("url")
+            except Exception:  # noqa: BLE001
+                post_url = None
+        for comment in comments:
+            self.handle_comment(comment, post_id, post_url)
+
+    def _is_blocked(self, text):
+        lowered = text.lower()
+        return any(word in lowered for word in self._block_words)
+
+    def handle_comment(self, comment, post_id, post_url):
+        if not isinstance(comment, dict):
+            return
+        comment_id = str(comment.get("id") or "")
+        if not comment_id:
+            return
+        if self.store.was_delivered("comment", comment_id):
+            return
+        text = (comment.get("text") or "").strip()
+        if not text:
+            return
+        if not self._comments_bootstrapped:
+            # Primeira varredura: marca como visto sem criar conversa.
+            self.store.mark_delivered("comment", comment_id, None)
+            return
+        if self._is_blocked(text):
+            self.store.mark_delivered("comment", comment_id, None)
+            self.note(f"Comentário {comment_id} ignorado (palavra bloqueada)")
+            return
+        username = (comment.get("author") or "").strip()
+        nickname = (comment.get("author_nickname") or "").strip()
+        display_name = f"@{username}" if username else (nickname or "TikTok")
+        source_id = f"tiktok-user-{username}" if username else "tiktok-user-desconhecido"
+        try:
+            self.chatwoot.ensure_contact(
+                source_id,
+                display_name,
+                custom_attributes={
+                    "tiktok_username": username,
+                    "tiktok_user_id": username,
+                },
+            )
+            display_id = self.store.get_comment_conversation(comment_id)
+            if not display_id:
+                display_id = self.chatwoot.ensure_conversation(
+                    source_id,
+                    {
+                        "tiktok_tipo": "comentario",
+                        "tiktok_post_id": str(post_id),
+                        "tiktok_post_url": post_url or "",
+                        "tiktok_comment_id": comment_id,
+                    },
+                )
+                if display_id:
+                    self.store.save_comment_conversation(comment_id, display_id, post_id)
+                    self.store.save_display_map(display_id, source_id)
+            if not display_id:
+                self.note(f"Não consegui abrir a conversa do comentário {comment_id}")
+                return
+            content = f"{text}\n\nVídeo: {post_url}" if post_url else text
+            created = self.chatwoot.create_message(
+                source_id, display_id, content, echo_id=f"tiktok-comment-{comment_id}"
+            )
+            chatwoot_id = created.get("id") if isinstance(created, dict) else None
+            self.store.mark_delivered("comment", comment_id, chatwoot_id)
+            self.counters["comentario_recebido"] += 1
+            self.last_comment_at = self._now()
+            self.note(f"Comentário entregue no Chatwoot ({comment_id})")
+        except Exception as exc:  # noqa: BLE001 - tenta de novo no próximo poll
+            self.counters["erro"] += 1
+            self.last_error = str(exc)
+            self.note(f"Falha ao entregar comentário {comment_id}: {exc}")
+
+    # -- resposta saindo (webhook do Chatwoot) -----------------------------
+
+    def handle_outbound(self, payload):
+        """Recebe o payload do webhook message_created do Chatwoot.
+
+        Só reage a mensagem de saída, não privada, de conversa TikTok.
+        """
+        if not isinstance(payload, dict):
+            return
+        if payload.get("event") != "message_created":
+            return
+        if payload.get("message_type") != "outgoing":
+            return
+        if payload.get("private"):
+            return
+        conversation = payload.get("conversation") or {}
+        attrs = conversation.get("custom_attributes") or {}
+        tipo = attrs.get("tiktok_tipo")
+        if tipo not in ("dm", "comentario"):
+            return
+        content = (payload.get("content") or "").strip()
+        message_id = payload.get("id")
+        display_id = conversation.get("id")
+        if tipo == "dm":
+            self._send_dm(display_id, attrs.get("tiktok_chat_id"), content, payload, message_id)
+        else:
+            self._reply_comment(
+                display_id,
+                attrs.get("tiktok_post_id"),
+                attrs.get("tiktok_comment_id"),
+                content,
+                message_id,
+            )
+
+    def _send_dm(self, display_id, chat_id, content, payload, message_id):
+        if not chat_id:
+            return
+        attachments = payload.get("attachments") or []
+        if not content and attachments:
+            self._notify_agent(
+                display_id,
+                "O anexo não foi enviado: a DM do TikTok só aceita texto. "
+                "Escreva a mensagem em texto para enviar.",
+            )
+            return
+        if not content:
+            return
+        try:
+            self.tiktok.send_message(chat_id, content, client_id=f"chatwoot-{message_id}")
+            self.counters["enviada"] += 1
+            self.last_send_at = self._now()
+            self.note(f"Resposta enviada no TikTok (chat {chat_id})")
+        except Exception as exc:  # noqa: BLE001
+            self.counters["erro"] += 1
+            self.last_error = str(exc)
+            self._notify_agent(
+                display_id,
+                f"Não consegui enviar no TikTok: {self._friendly_error(exc)}",
+            )
+
+    def _reply_comment(self, display_id, post_id, comment_id, content, message_id):
+        if not post_id or not comment_id:
+            return
+        if len(content) > COMMENT_MAX_CHARS:
+            self._notify_agent(
+                display_id,
+                f"Sua resposta tinha {len(content)} caracteres e não foi enviada: "
+                f"o TikTok só aceita até {COMMENT_MAX_CHARS} caracteres na resposta "
+                "de comentário. Resuma e envie de novo.",
+            )
+            return
+        if not content:
+            return
+        try:
+            self.tiktok.reply_comment(post_id, comment_id, content)
+            self.counters["enviada"] += 1
+            self.last_send_at = self._now()
+            self.note(f"Resposta de comentário enviada no TikTok ({comment_id})")
+        except Exception as exc:  # noqa: BLE001
+            self.counters["erro"] += 1
+            self.last_error = str(exc)
+            self._notify_agent(
+                display_id,
+                f"Não consegui responder o comentário no TikTok: {self._friendly_error(exc)}",
+            )
+
+    def _notify_agent(self, display_id, text):
+        """Cria uma mensagem de entrada na conversa para a agente ver."""
+        if not display_id:
+            self.note(f"Aviso não entregue (sem conversa): {text}")
+            return
+        source_id = self.store.get_source_by_display(display_id)
+        if not source_id:
+            self.note(f"Aviso não entregue (sem contato p/ conversa {display_id}): {text}")
+            return
+        try:
+            self.chatwoot.create_message(
+                source_id,
+                display_id,
+                text,
+                echo_id=f"ponte-aviso-{uuid.uuid4().hex[:12]}",
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.note(f"Não consegui avisar a agente na conversa {display_id}: {exc}")
+
+    # -- sessão caiu: avisa a equipe dentro do Chatwoot --------------------
+
+    def _disconnect_alert(self):
+        if self._disconnect_alert_sent:
+            return
+        self._disconnect_alert_sent = True
+        self.note("Sessão do TikTok caiu — avisando a equipe no Chatwoot")
+        try:
+            self.chatwoot.ensure_contact(STATUS_SOURCE_ID, "TikTok — status")
+            display_id = self.chatwoot.ensure_conversation(
+                STATUS_SOURCE_ID, {"tiktok_tipo": "status"}
+            )
+            if display_id:
+                self.chatwoot.create_message(
+                    STATUS_SOURCE_ID,
+                    display_id,
+                    "O robô do TikTok desconectou. Abra a página de status da ponte "
+                    "e escaneie o QR de novo com o celular.",
+                    echo_id=f"ponte-status-{int(time.time())}",
+                )
+        except Exception as exc:  # noqa: BLE001
+            self.note(f"Não consegui avisar a desconexão no Chatwoot: {exc}")
+
+    # -- página de status ---------------------------------------------------
+
+    def login_display(self):
+        """Estado atual do login para a página de status."""
+        try:
+            view = self.tiktok.login_state()
+        except Exception as exc:  # noqa: BLE001
+            return {"error": str(exc), "qr": self.last_qr, "prompt": self.last_prompt}
+        if not isinstance(view, dict):
+            return {"error": "resposta inesperada do TikSocket", "qr": self.last_qr}
+        if view.get("qr"):
+            self.last_qr = view.get("qr")
+        if view.get("prompt"):
+            self.last_prompt = view.get("prompt")
+        state = str(view.get("state") or "")
+        if state == "open":
+            self.connection = "aberto"
+        elif state == "qr":
+            self.connection = "qr"
+        elif state == "verify":
+            self.connection = "verificacao"
+        view.setdefault("qr", self.last_qr)
+        view.setdefault("prompt", self.last_prompt)
+        return view
