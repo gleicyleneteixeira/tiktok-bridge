@@ -5,6 +5,16 @@
 As mensagens do TikTok (DM e comentários) chegam no Chatwoot, na caixa
 **TikTok**, e você responde lá, igual ao WhatsApp.
 
+## Criar a caixa (cadastro automático)
+
+1. No Chatwoot: **Configurações → Caixas de entrada → Adicionar caixa
+   de entrada → TikTok Lite**.
+2. Dê o nome e salve. Pronto — o Chatwoot cadastra a caixa na ponte
+   sozinho. Não precisa copiar identifier nem secret para lugar nenhum.
+3. Se a página de status da ponte disser **"nenhuma caixa cadastrada"**,
+   a caixa ainda não foi criada (ou o cadastro não chegou): crie a caixa
+   de novo e atualize a página.
+
 ## Primeiro login (só uma vez)
 
 1. Abra a página de status (o endereço foi passado no deploy, termina

@@ -1,11 +1,20 @@
 # Deploy da ponte TikTok no Portainer (stack separada)
 
 > Stack **separada** só do TikTok. Não mexe na stack do Chatwoot e não
-> muda nada no código do Chatwoot: a ponte usa a caixa de API que o
-> Chatwoot já tem. Rollback é remover a stack no Portainer e excluir
+> muda nada no código do Chatwoot: a ponte usa a caixa **TikTok Lite**
+> que o Chatwoot já tem. Rollback é remover a stack no Portainer e excluir
 > a caixa. A stack é Swarm — ela **não constrói imagens**: o que roda
 > são as imagens prontas no GHCR, construídas pelo GitHub Actions
 > (ver `.github/workflows/build-images.yml`).
+
+> **Cadastro automático:** ao criar a caixa TikTok Lite no Chatwoot, o
+> próprio Chatwoot entrega o identifier e o secret para a ponte
+> (`POST /register-inbox`). Não é mais preciso copiar identifier e
+> secret para as variáveis da stack — a ponte sobe sem caixa e a caixa
+> chega sozinha quando é criada. As variáveis
+> `CHATWOOT_INBOX_IDENTIFIER` e `CHATWOOT_WEBHOOK_SECRET` continuam
+> existindo, mas são opcionais: só fazem falta no fluxo manual antigo
+> (caixa API).
 
 ## 0. Antes de tudo — o que precisa estar pronto
 
@@ -45,28 +54,42 @@ registro para `tiktok-ponte.bigcreditos.com.br` apontando para o IP do
 servidor (o mesmo IP de `atender.bigcreditos.com.br`). Aguarde a
 propagação antes do passo 7 — sem DNS, a página de status não abre.
 
-## 3. Criar a caixa "TikTok" no Chatwoot (conta 1)
+## 3. Criar a caixa "TikTok Lite" no Chatwoot (conta 1)
 
 1. No Chatwoot: **Configurações → Caixas de entrada → Adicionar caixa de entrada**.
-2. Escolher **API**.
+2. Escolher **TikTok Lite**.
 3. Nome: `TikTok`.
-4. Em **Webhook URL**, colocar:
-   `https://tiktok-ponte.bigcreditos.com.br/webhook/chatwoot`
-   (troque o host se usar outro no passo 2 — tem que ser o mesmo).
-5. Salvar. O Chatwoot mostra o **identifier** e o **secret** da caixa.
-   Copie os dois — vão para as variáveis de ambiente no passo 5.
-6. **Deixe o "HMAC" da caixa DESLIGADO.** Se ligar, a ponte não consegue
-   criar os contatos (ela não tem o token HMAC).
+4. Informar a URL da ponte (o mesmo host do passo 2):
+   `https://tiktok-ponte.bigcreditos.com.br`
+5. Salvar. O Chatwoot cadastra a caixa na ponte sozinho — não precisa
+   copiar identifier nem secret para lugar nenhum. A página de status
+   da ponte passa a mostrar a caixa cadastrada.
+6. **Fluxo manual antigo (só se a caixa for do tipo API):** criar a
+   caixa **API**, copiar o identifier e o secret mostrados e colocá-los
+   nas variáveis `CHATWOOT_INBOX_IDENTIFIER` e `CHATWOOT_WEBHOOK_SECRET`
+   da stack (passo 5). Nesse caso, deixe o "HMAC" da caixa DESLIGADO —
+   se ligar, a ponte não consegue criar os contatos (ela não tem o
+   token HMAC).
 
 ## 4. Gerar os 3 tokens
 
 São três valores aleatórios (um protege a API do robô, um criptografa
 a sessão do TikTok, um protege a página de status). Sem terminal: no
 Portainer, abra **Containers**, clique em qualquer container, abra
-**Console** → **Connect** e rode (um de cada vez, anote os 3 valores):
+**Console** → **Connect** e rode (um de cada vez, anote os 3 valores).
+
+Os dois tokens de proteção (`TIKSOCKET_TOKEN` e `BRIDGE_STATUS_TOKEN`)
+podem ser hex:
 
 ```bash
 openssl rand -hex 32
+```
+
+A chave da sessão (`TIKSOCKET_KEY`) **não pode ser hex** — tem que ser
+uma chave Fernet (44 caracteres base64 de 32 bytes). Gere com:
+
+```bash
+python3 -c "import os,base64;print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
 ```
 
 Ou use um gerador de senhas online. Nunca coloque esses valores no
@@ -93,16 +116,20 @@ GitHub nem no chat — só nas variáveis da stack, no passo 5.
    | `TIKSOCKET_TZ` | `America/Sao_Paulo` |
    | `TIKTOK_ACCOUNT` | `default` |
    | `CHATWOOT_URL` | `https://atender.bigcreditos.com.br` |
-   | `CHATWOOT_INBOX_IDENTIFIER` | identifier da caixa criada no passo 3 |
-   | `CHATWOOT_WEBHOOK_SECRET` | secret da caixa criada no passo 3 |
-   | `BRIDGE_STATUS_TOKEN` | 3º valor gerado no passo 4 |
+   | `CHATWOOT_INBOX_IDENTIFIER` | (opcional — só no fluxo manual da caixa API; com a caixa TikTok Lite o cadastro é automático) |
+   | `CHATWOOT_WEBHOOK_SECRET` | (opcional — idem) |
+   | `BRIDGE_STATUS_TOKEN` | 3º valor gerado no passo 4 — **obrigatório**: além de proteger a página de status, é ele que autentica o cadastro automático da caixa (`POST /register-inbox`). Sem ele, o endpoint fica desativado e a caixa Lite não consegue se cadastrar. |
    | `BRIDGE_HOSTNAME` | `tiktok-ponte.bigcreditos.com.br` (mesmo do passo 2) |
    | `COMMENT_POLL_SECONDS` | `300` |
    | `COMMENT_BLOCK_WORDS` | (vazio — só preencha se quiser ignorar comentários com certas palavras) |
    | `LOG_LEVEL` | `INFO` |
 
    Se alguma variável ficar vazia por engano, a ponte recusa subir e
-   diz na tela de logs quais faltam (ver passo 6).
+   diz na tela de logs quais faltam (ver passo 6). As duas variáveis da
+   caixa (`CHATWOOT_INBOX_IDENTIFIER` e `CHATWOOT_WEBHOOK_SECRET`) podem
+   ficar vazias: a ponte sobe sem caixa e aguarda o cadastro automático.
+   Se uma delas estiver preenchida na stack, ela tem precedência sobre
+   o cadastro automático.
 8. Clique em **Deploy the stack** e aguarde. No ambiente Swarm, a
    stack é criada como stack Swarm.
 
@@ -135,7 +162,34 @@ GitHub nem no chat — só nas variáveis da stack, no passo 5.
    conversa no Chatwoot (até ~5 min).
 5. Responda o comentário com até 150 caracteres e confirme no TikTok.
 
-## 9. Atualizar depois (quando o código mudar)
+## 9. Como funciona o cadastro automático (endpoint da ponte)
+
+Quando a caixa TikTok Lite é criada no Chatwoot, o Chatwoot chama:
+
+```
+POST https://tiktok-ponte.bigcreditos.com.br/register-inbox
+Authorization: Bearer <BRIDGE_STATUS_TOKEN>
+Content-Type: application/json
+
+{"identifier": "...", "secret": "...", "webhook_url": "...", "inbox_name": "..."}
+```
+
+Respostas: `200 {"ok": true}` quando grava; `401 {"error": "unauthorized"}`
+sem token válido (e o endpoint fica desativado se `BRIDGE_STATUS_TOKEN`
+não estiver configurado — nunca aceita cadastro sem autenticação);
+`400 {"error": "invalid_json"}` com corpo inválido e
+`400 {"error": "missing_fields"}` sem `identifier` ou `secret`.
+
+O cadastro fica salvo no banco da ponte (volume `tiktok-bridge-ponte-data`)
+e sobrevive a reinícios. Criar outra caixa substitui o cadastro anterior
+(uma ponte = uma conta TikTok). Se as variáveis de ambiente da caixa
+estiverem preenchidas na stack, elas valem mais que o cadastro.
+
+Enquanto não há caixa cadastrada, a ponte sobe normal, a página de status
+mostra "nenhuma caixa cadastrada" e as DMs/comentários que chegam aguardam
+— são tentados de novo na próxima sincronização, sem se perder.
+
+## 10. Atualizar depois (quando o código mudar)
 
 1. O push no GitHub dispara a Action, que publica imagens novas.
 2. No Portainer: **Stacks → tiktok-bridge** → **Re-pull image and
@@ -145,14 +199,21 @@ GitHub nem no chat — só nas variáveis da stack, no passo 5.
    stack (Stacks → tiktok-bridge → **Editor** → Environment variables),
    depois **Update the stack**.
 
-## 10. Se algo der errado
+## 11. Se algo der errado
 
 - **Pull com "unauthorized" ou "not found":** a Action ainda não rodou
   ou o pacote do GHCR está privado. Confira a Action verde no GitHub
   e, no GitHub, abra o pacote e deixe a visibilidade pública.
+- **Página de status diz "nenhuma caixa cadastrada":** a caixa TikTok
+  Lite ainda não foi criada, ou o cadastro não chegou. Confira se o
+  `BRIDGE_STATUS_TOKEN` da stack é o mesmo que o Chatwoot usa para
+  chamar o `/register-inbox` e crie a caixa de novo. Sem
+  `BRIDGE_STATUS_TOKEN` o endpoint fica desativado.
 - **Ponte reiniciando e dizendo que faltam variáveis:** alguma variável
   do passo 5 ficou vazia. Abra a stack → **Editor** → confira as
-  variáveis e clique em **Update the stack**.
+  variáveis e clique em **Update the stack**. (As variáveis da caixa
+  podem ficar vazias — só `TIKSOCKET_TOKEN` e `CHATWOOT_URL` são
+  obrigatórias.)
 - **Serviço com erro de rede `minha_rede`:** a rede tem que existir —
   é a mesma rede do Chatwoot. Confira em **Networks** no Portainer.
 - **Página de status não abre / erro de certificado:** o DNS do passo 2
@@ -168,7 +229,7 @@ GitHub nem no chat — só nas variáveis da stack, no passo 5.
 - **Mensagem não sai do Chatwoot para o TikTok:** a ponte avisa dentro
   da própria conversa no Chatwoot, com o motivo.
 
-## 11. Desligar tudo (rollback)
+## 12. Desligar tudo (rollback)
 
 1. No Portainer: **Stacks → tiktok-bridge** → **Remove the stack**.
 2. No Chatwoot, exclua a caixa "TikTok" (Configurações → Caixas de
@@ -181,7 +242,7 @@ GitHub nem no chat — só nas variáveis da stack, no passo 5.
    `tiktok-bridge-tiktok-data` e `tiktok-bridge-ponte-data`. Aí o
    próximo deploy pede login por QR de novo.
 
-## 12. Fallback manual (só se o Portainer não for possível)
+## 13. Fallback manual (só se o Portainer não for possível)
 
 ```bash
 # Copiar a pasta para o servidor e entrar nela:

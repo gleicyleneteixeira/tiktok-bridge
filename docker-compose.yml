@@ -68,9 +68,11 @@ services:
     networks:
       - tiktok-net
       - minha_rede
+    # depends_on em forma de lista: o Swarm ignora depends_on no deploy,
+    # mas o Portainer rejeita a forma longa (condition: service_healthy).
+    # A ponte já reconecta sozinha se o TikSocket ainda estiver subindo.
     depends_on:
-      tiksocket:
-        condition: service_healthy
+      - tiksocket
     restart: unless-stopped
     deploy:
       replicas: 1
