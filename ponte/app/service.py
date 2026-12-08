@@ -70,6 +70,33 @@ class BridgeService:
             if word.strip()
         ]
 
+    # -- cadastro da caixa (endpoint /register-inbox) --------------------
+
+    def effective_inbox_identifier(self):
+        """Identifier da caixa a usar agora: env primeiro, senão o cadastro
+        feito pelo endpoint. String vazia quando não há caixa nenhuma."""
+        if self.config.chatwoot_inbox_identifier:
+            return self.config.chatwoot_inbox_identifier
+        registered = self.store.registered_inbox()
+        return (registered or {}).get("identifier") or ""
+
+    def effective_webhook_secret(self):
+        """Secret do webhook a usar agora: env primeiro, senão o cadastro
+        feito pelo endpoint. String vazia quando não há caixa nenhuma."""
+        if self.config.chatwoot_webhook_secret:
+            return self.config.chatwoot_webhook_secret
+        registered = self.store.registered_inbox()
+        return (registered or {}).get("secret") or ""
+
+    def has_inbox(self):
+        return bool(self.effective_inbox_identifier())
+
+    def register_inbox(self, identifier, secret, webhook_url=None, inbox_name=None):
+        """Grava o cadastro vindo do Chatwoot (POST /register-inbox)."""
+        self.store.save_registered_inbox(identifier, secret, webhook_url, inbox_name)
+        label = inbox_name or identifier
+        self.note(f"Caixa cadastrada pelo Chatwoot: {label} (identifier {identifier})")
+
     # -- utilidades -----------------------------------------------------
 
     def note(self, message):
@@ -201,6 +228,11 @@ class BridgeService:
         elif kind == "unsupported":
             text = text or "[mensagem não suportada pelo robô]"
         if not text and not attachments:
+            return
+        if not self.has_inbox():
+            # Sem caixa cadastrada (nem env, nem endpoint): aguarda. Não
+            # marca como entregue — tenta de novo na próxima sincronização.
+            self.note(f"DM {msg_id} aguardando: nenhuma caixa cadastrada ainda")
             return
         peer = chat.get("name") or "TikTok"
         source_id = f"tiktok-chat-{chat_id}"
@@ -348,6 +380,10 @@ class BridgeService:
         if self._is_blocked(text):
             self.store.mark_delivered("comment", comment_id, None)
             self.note(f"Comentário {comment_id} ignorado (palavra bloqueada)")
+            return
+        if not self.has_inbox():
+            # Sem caixa cadastrada: aguarda, sem marcar como entregue.
+            self.note(f"Comentário {comment_id} aguardando: nenhuma caixa cadastrada ainda")
             return
         username = (comment.get("author") or "").strip()
         nickname = (comment.get("author_nickname") or "").strip()
@@ -504,6 +540,9 @@ class BridgeService:
         if self._disconnect_alert_sent:
             return
         self._disconnect_alert_sent = True
+        if not self.has_inbox():
+            self.note("Sessão do TikTok caiu, mas não há caixa cadastrada para avisar")
+            return
         self.note("Sessão do TikTok caiu — avisando a equipe no Chatwoot")
         try:
             self.chatwoot.ensure_contact(STATUS_SOURCE_ID, "TikTok — status")

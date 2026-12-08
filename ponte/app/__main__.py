@@ -38,6 +38,10 @@ def main():
     tiktok = TikSocketClient(config.tiksocket_url, config.tiksocket_token, config.tiktok_account)
     chatwoot = ChatwootClient(config.chatwoot_url, config.chatwoot_inbox_identifier)
     service = BridgeService(config, store, tiktok, chatwoot)
+    # O identifier é resolvido a cada chamada (env primeiro, senão o
+    # cadastro via /register-inbox), então a caixa pode chegar depois
+    # da ponte subir sem precisar reiniciar.
+    chatwoot.set_identifier_source(service.effective_inbox_identifier)
 
     try:
         tiktok.health()

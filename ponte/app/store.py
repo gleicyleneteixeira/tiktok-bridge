@@ -140,6 +140,45 @@ class Store:
             )
             self._conn.commit()
 
+    # -- caixa cadastrada via endpoint ------------------------------------
+
+    def save_registered_inbox(self, identifier, secret, webhook_url=None, inbox_name=None):
+        """Guarda o cadastro da caixa (endpoint POST /register-inbox).
+
+        Uma linha só: um novo cadastro substitui o anterior. As chaves
+        ficam na tabela state, como o resto do estado interno.
+        """
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO state (key, value) VALUES (?, ?)",
+                ("inbox_identifier", str(identifier)),
+            )
+            self._conn.execute(
+                "INSERT OR REPLACE INTO state (key, value) VALUES (?, ?)",
+                ("inbox_secret", str(secret)),
+            )
+            self._conn.execute(
+                "INSERT OR REPLACE INTO state (key, value) VALUES (?, ?)",
+                ("inbox_webhook_url", str(webhook_url or "")),
+            )
+            self._conn.execute(
+                "INSERT OR REPLACE INTO state (key, value) VALUES (?, ?)",
+                ("inbox_name", str(inbox_name or "")),
+            )
+            self._conn.commit()
+
+    def registered_inbox(self):
+        """Devolve o cadastro da caixa como dict, ou None se não há."""
+        identifier = self.get_state("inbox_identifier")
+        if not identifier:
+            return None
+        return {
+            "identifier": identifier,
+            "secret": self.get_state("inbox_secret") or "",
+            "webhook_url": self.get_state("inbox_webhook_url") or "",
+            "inbox_name": self.get_state("inbox_name") or "",
+        }
+
     def close(self):
         with self._lock:
             self._conn.close()

@@ -60,7 +60,20 @@ def encode_multipart(fields, files):
 class ChatwootClient:
     def __init__(self, base_url, inbox_identifier):
         self.base_url = base_url.rstrip("/")
-        self.identifier = inbox_identifier
+        # inbox_identifier pode ser uma string (fluxo manual / caixa API)
+        # ou um callable sem argumentos (cadastro via /register-inbox, que
+        # pode chegar depois da ponte subir). O identifier é resolvido a
+        # cada chamada, nunca guardado em cache.
+        self._identifier_source = inbox_identifier
+
+    @property
+    def identifier(self):
+        source = self._identifier_source
+        return source() if callable(source) else source
+
+    def set_identifier_source(self, source):
+        """Troca a fonte do identifier (string ou callable)."""
+        self._identifier_source = source
 
     def _url(self, path):
         return f"{self.base_url}/public/api/v1/inboxes/{self.identifier}{path}"

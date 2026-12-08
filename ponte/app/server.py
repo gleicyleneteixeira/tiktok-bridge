@@ -3,11 +3,14 @@
 Rotas:
 - GET  /health            -> {"status": "ok"} (para o healthcheck do Docker)
 - GET  /                  -> página de status (QR, verificação, contadores, log)
+- GET  /login             -> estado do login em JSON (para o Chatwoot)
 - GET  /login/screenshot  -> foto do quebra-cabeça (via TikSocket)
 - POST /login/code        -> envia o código de verificação ao TikTok
 - POST /login/tap         -> arrasta no quebra-cabeça (coordenadas 0 a 1)
 - POST /login/qr          -> pede um QR novo
 - POST /webhook/chatwoot  -> recebe message_created do Chatwoot
+- POST /register-inbox    -> cadastro automático da caixa TikTok Lite
+  (o Chatwoot entrega identifier e secret ao criar a caixa)
 
 O webhook é autenticado pela assinatura HMAC do Chatwoot:
   X-Chatwoot-Signature: sha256=<HMAC-SHA256(secret, "<timestamp>.<corpo>")>
@@ -111,6 +114,9 @@ class BridgeHTTPServer:
                 if parsed.path == "/health":
                     self._send_json(200, {"status": "ok"})
                     return
+                if parsed.path == "/login":
+                    self._handle_login_state()
+                    return
                 if parsed.path == "/login/screenshot":
                     self._handle_screenshot()
                     return
@@ -123,6 +129,9 @@ class BridgeHTTPServer:
                 parsed = urlparse(self.path)
                 if parsed.path == "/webhook/chatwoot":
                     self._handle_webhook()
+                    return
+                if parsed.path == "/register-inbox":
+                    self._handle_register_inbox()
                     return
                 if parsed.path in ("/login/code", "/login/tap", "/login/qr"):
                     self._handle_login_action(parsed.path)
@@ -138,22 +147,127 @@ class BridgeHTTPServer:
                 view = service.login_display()
                 self._send(200, render_status_page(service, view, self._token_suffix()))
 
+            def _handle_login_state(self):
+                """GET /login: estado do login em JSON, para o Chatwoot
+                mostrar o QR e a verificação dentro dele, sem abrir a
+                página de status. Mesmo token da página de status."""
+                if not self._status_token_ok():
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+                view = service.login_display()
+                if not isinstance(view, dict):
+                    view = {"error": "resposta inesperada do TikSocket"}
+                prompt = view.get("prompt") or {}
+                # O TikSocket nem sempre marca needs_code quando a
+                # verificação é por código (ex.: código de 6 dígitos por
+                # e-mail): em estado "verify" o código é o caminho real,
+                # então o flag é derivado aqui para o Chatwoot (e a
+                # página) mostrarem o campo sempre.
+                if (view.get("state") or "") in ("verify", "verificacao"):
+                    prompt = dict(prompt)
+                    prompt["needs_code"] = True
+                payload = {
+                    "state": view.get("state") or "",
+                    "status": view.get("status") or "",
+                    "profile": view.get("profile") or {},
+                    "qr": view.get("qr") or {},
+                    "prompt": prompt,
+                }
+                if view.get("error"):
+                    payload["error"] = view.get("error")
+                self._send_json(200, payload)
+
             def _handle_screenshot(self):
                 if not self._status_token_ok():
                     self._send_json(401, {"error": "unauthorized"})
                     return
-                try:
-                    image = service.tiktok.puzzle_screenshot()
-                except Exception as exc:  # noqa: BLE001
-                    self._send_json(502, {"error": str(exc)})
+                # O TikSocket às vezes devolve 500 transitório ("Server got
+                # itself in trouble") e a imagem do quebra-cabeça não
+                # carrega: tenta de novo UMA vez após ~1 s antes de
+                # desistir.
+                last_exc = None
+                for attempt in range(2):
+                    try:
+                        image = service.tiktok.puzzle_screenshot()
+                    except Exception as exc:  # noqa: BLE001
+                        last_exc = exc
+                        if attempt == 0:
+                            time.sleep(1)
+                        continue
+                    self._send(200, image, "image/jpeg")
                     return
-                self._send(200, image, "image/jpeg")
+                self._send_json(
+                    502, {"error": f"screenshot_unavailable: {last_exc}"}
+                )
+
+            @staticmethod
+            def _parse_tap_json(payload):
+                """Lê as coordenadas do corpo JSON de /login/tap.
+
+                Devolve (x, y) ou (x, y, x2, y2); None quando algum número
+                é inválido. x/y ausentes valem 0.5, como no formulário;
+                x2 ausente (ou null) significa um toque só.
+                """
+
+                def _num(value, default=None):
+                    if value is None:
+                        return default
+                    if isinstance(value, bool):
+                        return None
+                    try:
+                        return float(value)
+                    except (TypeError, ValueError):
+                        return None
+
+                x = _num(payload.get("x"), 0.5)
+                y = _num(payload.get("y"), 0.5)
+                if x is None or y is None:
+                    return None
+                if payload.get("x2") is not None:
+                    x2 = _num(payload.get("x2"))
+                    y2 = _num(payload.get("y2"), 0.5)
+                    if x2 is None or y2 is None:
+                        return None
+                    return (x, y, x2, y2)
+                return (x, y)
 
             def _handle_login_action(self, path):
                 if not self._status_token_ok():
                     self._send_json(401, {"error": "unauthorized"})
                     return
                 body = self._read_body()
+                content_type = (self.headers.get("Content-Type") or "").lower()
+                if "application/json" in content_type:
+                    # Modo JSON (Chatwoot): responde JSON, sem redirect.
+                    try:
+                        payload = json.loads(body) if body else {}
+                    except ValueError:
+                        self._send_json(400, {"error": "invalid_json"})
+                        return
+                    if not isinstance(payload, dict):
+                        self._send_json(400, {"error": "invalid_json"})
+                        return
+                    try:
+                        if path == "/login/code":
+                            code = str(payload.get("code") or "").strip()
+                            if not code:
+                                self._send_json(400, {"error": "missing_code"})
+                                return
+                            service.tiktok.submit_code(code)
+                        elif path == "/login/tap":
+                            coords = self._parse_tap_json(payload)
+                            if coords is None:
+                                self._send_json(400, {"error": "invalid_numbers"})
+                                return
+                            service.tiktok.tap(*coords)
+                        elif path == "/login/qr":
+                            service.tiktok.request_qr()
+                    except Exception as exc:  # noqa: BLE001
+                        self._send_json(502, {"error": str(exc)})
+                        return
+                    self._send_json(200, {"ok": True})
+                    return
+                # Modo formulário (página de status): comportamento antigo.
                 form = parse_qs(body.decode("utf-8", "replace"))
                 try:
                     if path == "/login/code":
@@ -175,12 +289,49 @@ class BridgeHTTPServer:
                     return
                 self._redirect("/" + self._token_suffix())
 
+            # -- cadastro da caixa (endpoint do Chatwoot) ----------------
+
+            def _handle_register_inbox(self):
+                # Falhar fechado: sem BRIDGE_STATUS_TOKEN configurado o
+                # endpoint fica desativado — nunca aceitar cadastro sem
+                # autenticação.
+                token = self.config_status_token
+                auth = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+                if not token or not auth or not hmac.compare_digest(auth, token):
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+                body = self._read_body()
+                try:
+                    payload = json.loads(body)
+                except ValueError:
+                    self._send_json(400, {"error": "invalid_json"})
+                    return
+                if not isinstance(payload, dict):
+                    self._send_json(400, {"error": "invalid_json"})
+                    return
+                identifier = (payload.get("identifier") or "").strip()
+                secret = (payload.get("secret") or "").strip()
+                if not identifier or not secret:
+                    self._send_json(400, {"error": "missing_fields"})
+                    return
+                service.register_inbox(
+                    identifier,
+                    secret,
+                    webhook_url=payload.get("webhook_url"),
+                    inbox_name=payload.get("inbox_name"),
+                )
+                self._send_json(200, {"ok": True})
+
             # -- webhook do Chatwoot --------------------------------------
 
             def _handle_webhook(self):
                 body = self._read_body()
-                if not verify_signature(
-                    config.chatwoot_webhook_secret,
+                # O secret é o efetivo (env primeiro, senão o cadastro via
+                # /register-inbox). Sem secret nenhum, recusa tudo: sem
+                # caixa não há assinatura válida para conferir.
+                secret = service.effective_webhook_secret()
+                if not secret or not verify_signature(
+                    secret,
                     self.headers.get("X-Chatwoot-Timestamp"),
                     self.headers.get("X-Chatwoot-Signature"),
                     body,
@@ -240,9 +391,11 @@ def render_status_page(service, view, token_suffix):
             '<form method="post" action="/login/qr' + token_suffix + '">'
             '<button type="submit">Gerar outro QR</button></form>'
         )
-    elif state == "qr":
+    elif state not in ("open", "aberto", "verify", "verificacao"):
+        # Sem QR ainda (ex.: estado "none", login nunca iniciado): o botão
+        # precisa aparecer aqui também, senão não há como pedir o QR.
         qr_html = (
-            '<p>O QR ainda não apareceu. Aguarde alguns segundos e atualize a página.</p>'
+            '<p>O QR ainda não apareceu. Toque em Pedir QR, aguarde alguns segundos e atualize a página.</p>'
             '<form method="post" action="/login/qr' + token_suffix + '">'
             '<button type="submit">Pedir QR</button></form>'
         )
@@ -258,7 +411,10 @@ def render_status_page(service, view, token_suffix):
         prompt_html = f"<h2>{title}</h2><ul>{lines}</ul>"
         if buttons:
             prompt_html += f"<p>Botões: </p><ul>{buttons}</ul>"
-        if prompt.get("needs_code"):
+        # O campo de código aparece sempre em estado "verify": o TikSocket
+        # nem sempre marca needs_code (ex.: código de 6 dígitos por
+        # e-mail), e o código é o caminho real da verificação.
+        if state in ("verify", "verificacao") or prompt.get("needs_code"):
             prompt_html += (
                 '<form method="post" action="/login/code' + token_suffix + '">'
                 '<label>Código recebido por SMS ou e-mail: '
@@ -279,6 +435,17 @@ def render_status_page(service, view, token_suffix):
             )
 
     error_html = f'<p style="color:#b91c1c;">Erro: {_esc(error)}</p>' if error else ""
+    inbox_id = service.effective_inbox_identifier()
+    if inbox_id:
+        registered = service.store.registered_inbox() or {}
+        inbox_name = registered.get("inbox_name") or ""
+        label = f"{_esc(inbox_name)} ({_esc(inbox_id)})" if inbox_name else _esc(inbox_id)
+        inbox_html = f"<p>Caixa do Chatwoot: <strong>{label}</strong></p>"
+    else:
+        inbox_html = (
+            "<p><strong>Nenhuma caixa cadastrada</strong> — crie a caixa "
+            "TikTok Lite no Chatwoot; o cadastro é automático.</p>"
+        )
     counters = service.counters
     lines = "".join(f"<li>{_esc(line)}</li>" for line in reversed(service.recent_lines))
 
@@ -301,6 +468,7 @@ ul {{ padding-left: 1.2em; }}
 <h1>TikTok — ponte para o Chatwoot</h1>
 <p><strong>{state_text}</strong>{f" ({status})" if status else ""}</p>
 {f"<p>Conta: @{username}</p>" if username else ""}
+{inbox_html}
 {error_html}
 {qr_html}
 {prompt_html}

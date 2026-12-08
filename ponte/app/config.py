@@ -35,15 +35,15 @@ class Config:
         return os.path.join(self.data_dir, "bridge.db")
 
     def _check(self):
+        # CHATWOOT_INBOX_IDENTIFIER e CHATWOOT_WEBHOOK_SECRET são
+        # opcionais: a caixa pode ser cadastrada depois da ponte subir,
+        # pelo endpoint POST /register-inbox. Só TIKSOCKET_TOKEN e
+        # CHATWOOT_URL continuam obrigatórios.
         missing = []
         if not self.tiksocket_token:
             missing.append("TIKSOCKET_TOKEN")
         if not self.chatwoot_url:
             missing.append("CHATWOOT_URL")
-        if not self.chatwoot_inbox_identifier:
-            missing.append("CHATWOOT_INBOX_IDENTIFIER")
-        if not self.chatwoot_webhook_secret:
-            missing.append("CHATWOOT_WEBHOOK_SECRET")
         if missing:
             raise ConfigError(
                 "Variáveis de ambiente obrigatórias não definidas: " + ", ".join(missing)
