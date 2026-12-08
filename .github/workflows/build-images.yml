@@ -1,0 +1,76 @@
+# Constrói as duas imagens da ponte e publica no GHCR.
+# Segue o padrão do workflow que ela já usa para o Chatwoot
+# (publish_ee_docker.yml): a cada push, constrói e publica com a tag
+# do nome da branch, e a main ganha também a tag "latest".
+# Roda a cada push em qualquer branch e manualmente
+# (Actions -> Run workflow).
+#
+# Tags publicadas (exemplo para a branch main):
+#   latest          -> última build da main (é a que a stack usa)
+#   main            -> build da branch main
+#   sha-<sha curto> -> build exata; para voltar a uma versão anterior,
+#                      coloque IMAGE_TAG=sha-<sha> na stack do Portainer
+#
+# O repositório é público, então os pacotes do GHCR ficam públicos e o
+# servidor baixa as imagens sem credencial. Se a visibilidade do
+# pacote estiver privada, o pull falha com "unauthorized" — nesse caso,
+# no GitHub, abra o pacote e mude a visibilidade para público.
+
+name: build-images
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags do TikSocket
+        id: meta-tiksocket
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/gleicyleneteixeira/tiktok-bridge-tiksocket
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=branch
+            type=sha
+
+      - name: Build e push TikSocket
+        uses: docker/build-push-action@v6
+        with:
+          context: ./tiksocket
+          push: true
+          tags: ${{ steps.meta-tiksocket.outputs.tags }}
+
+      - name: Tags da ponte
+        id: meta-ponte
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/gleicyleneteixeira/tiktok-bridge-ponte
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=branch
+            type=sha
+
+      - name: Build e push ponte
+        uses: docker/build-push-action@v6
+        with:
+          context: ./ponte
+          push: true
+          tags: ${{ steps.meta-ponte.outputs.tags }}
