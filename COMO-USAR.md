@@ -1,0 +1,57 @@
+# TikTok no Chatwoot — como usar
+
+## O que é
+
+As mensagens do TikTok (DM e comentários) chegam no Chatwoot, na caixa
+**TikTok**, e você responde lá, igual ao WhatsApp.
+
+## Primeiro login (só uma vez)
+
+1. Abra a página de status (o endereço foi passado no deploy, termina
+   com `?token=...`).
+2. Escaneie o QR com o TikTok no celular: **Perfil → ícone de escanear**.
+3. Se pedir código por SMS ou e-mail, digite o código na página.
+4. Quando a página disser **"Conectado"**, está pronto.
+
+## Quando a sessão cair
+
+Se aparecer uma conversa **"TikTok — status"** no Chatwoot avisando que
+o robô desconectou, é só abrir a página de status e escanear o QR de
+novo (leva ~1 minuto). As mensagens que chegaram enquanto estava fora
+aparecem depois, quando reconectar.
+
+## Se o TikTok pedir código ou quebra-cabeça
+
+- **Código:** chega por SMS ou e-mail. Digite na página de status, no
+  campo "Código recebido".
+- **Quebra-cabeça:** a página mostra a foto. Informe de onde a peça está
+  e para onde ela vai (é o campo "Arrastar"). Se não conseguir, feche e
+  escaneie o QR de novo.
+
+## Limites — o que NÃO dá para fazer
+
+- **DM só manda texto.** Se você anexar imagem, áudio ou arquivo na
+  resposta, ele não vai — a ponte avisa na conversa.
+- **Resposta de comentário: no máximo 150 caracteres.** Se passar, não
+  envia e a ponte avisa na conversa. Resuma e mande de novo.
+- **Quem nunca falou com a conta:** só recebe 1 mensagem até aceitar.
+- **Demora:** DM chega em até ~25 segundos; comentário em até ~5 minutos.
+- **Comentário vira uma conversa separada** no Chatwoot, com o link do
+  vídeo na primeira mensagem.
+
+## Riscos — leia com calma
+
+- O robô é contra os termos do TikTok. A conta **pode ser limitada**.
+  Se o TikTok começar a pedir verificação toda hora, é sinal para
+  pausar e avaliar.
+- O robô age como se fosse você: tudo que ele responde sai em nome da
+  conta. Não há separação entre "robô" e "pessoa" para o TikTok.
+- Se o TikTok mudar o site, o robô pode parar até atualizar. A página
+  de status mostra o erro.
+
+## Desligar
+
+Avise para desligar: remove-se a stack no Portainer
+(**Stacks → tiktok-bridge → Remove the stack**) e a caixa TikTok é
+excluída do Chatwoot. Nada do Chatwoot muda — é só parar. Os volumes
+continuam, então a sessão fica salva para ligar de novo sem QR.

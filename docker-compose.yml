@@ -1,0 +1,119 @@
+# TikTok -> Chatwoot (robô com login por QR)
+#
+# STACK SEPARADA no Portainer. NÃO vai dentro da stack do Chatwoot:
+# um erro no redeploy desta stack não pode derrubar o Chatwoot em
+# produção, e os contextos de build da ponte não existiriam no
+# contexto da stack dela.
+#
+# Deploy: Portainer -> Stacks -> Add stack -> Git repository
+# (URL do repositório, refs/heads/main, docker-compose.yml) e as
+# variáveis de ambiente na tela da stack. Ver DEPLOY.md.
+#
+# É uma stack Swarm: o "docker stack deploy" IGNORA o bloco "build:" e
+# NÃO constrói imagem nenhuma. Por isso os serviços NÃO têm "build:" —
+# o que roda é a "image:", construída pelo GitHub Actions e publicada
+# no GHCR (ver .github/workflows/build-images.yml).
+#
+# Só a ponte é alcançável de fora (pelo Traefik, via rede minha_rede).
+# A porta 8787 do TikSocket NÃO é publicada: ele só fala com a ponte
+# dentro da rede tiktok-net.
+
+version: "3.7"
+
+services:
+  tiksocket:
+    image: ghcr.io/gleicyleneteixeira/tiktok-bridge-tiksocket:${IMAGE_TAG:-latest}
+    environment:
+      TIKSOCKET_TOKEN: ${TIKSOCKET_TOKEN}
+      TIKSOCKET_KEY: ${TIKSOCKET_KEY}
+      TIKSOCKET_TZ: ${TIKSOCKET_TZ:-America/Sao_Paulo}
+    volumes:
+      - tiktok-bridge-tiktok-data:/data
+    networks:
+      - tiktok-net
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      resources:
+        limits:
+          cpus: "1"
+          memory: 1024M
+        reservations:
+          cpus: "0.5"
+          memory: 512M
+      restart_policy:
+        condition: on-failure
+
+  ponte:
+    image: ghcr.io/gleicyleneteixeira/tiktok-bridge-ponte:${IMAGE_TAG:-latest}
+    environment:
+      TIKSOCKET_URL: http://tiksocket:8787
+      TIKSOCKET_TOKEN: ${TIKSOCKET_TOKEN}
+      TIKTOK_ACCOUNT: ${TIKTOK_ACCOUNT:-default}
+      CHATWOOT_URL: ${CHATWOOT_URL:-https://atender.bigcreditos.com.br}
+      CHATWOOT_INBOX_IDENTIFIER: ${CHATWOOT_INBOX_IDENTIFIER}
+      CHATWOOT_WEBHOOK_SECRET: ${CHATWOOT_WEBHOOK_SECRET}
+      BRIDGE_HOST: 0.0.0.0
+      BRIDGE_PORT: 8080
+      BRIDGE_STATUS_TOKEN: ${BRIDGE_STATUS_TOKEN}
+      BRIDGE_DATA_DIR: /data
+      COMMENT_POLL_SECONDS: ${COMMENT_POLL_SECONDS:-300}
+      COMMENT_BLOCK_WORDS: ${COMMENT_BLOCK_WORDS:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - tiktok-bridge-ponte-data:/data
+    networks:
+      - tiktok-net
+      - minha_rede
+    depends_on:
+      tiksocket:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      resources:
+        limits:
+          cpus: "1"
+          memory: 1024M
+        reservations:
+          cpus: "0.25"
+          memory: 128M
+      restart_policy:
+        condition: on-failure
+      # Labels do Traefik: ficam em deploy.labels porque é stack Swarm
+      # (o Traefik lê as labels do serviço a partir daí).
+      # A ponte está em duas redes (tiktok-net + minha_rede), por isso
+      # a label traefik.docker.network diz ao Traefik por qual rede
+      # alcançar a ponte. O middleware sslheader é o mesmo da stack do
+      # Chatwoot — se a label de lá terminar diferente (@file em vez de
+      # @docker), copie o valor exato de lá.
+      labels:
+        - "traefik.enable=true"
+        - "traefik.docker.network=minha_rede"
+        - "traefik.http.routers.tiktok-ponte.rule=Host(`${BRIDGE_HOSTNAME:-tiktok-ponte.bigcreditos.com.br}`)"
+        - "traefik.http.routers.tiktok-ponte.entrypoints=websecure"
+        - "traefik.http.routers.tiktok-ponte.tls.certresolver=letsencryptresolver"
+        - "traefik.http.routers.tiktok-ponte.middlewares=sslheader@docker"
+        - "traefik.http.services.tiktok-ponte.loadbalancer.server.port=8080"
+        - "traefik.http.services.tiktok-ponte.loadbalancer.passHostHeader=true"
+
+volumes:
+  # Volumes externos: precisam ser criados antes, no Portainer
+  # (Volumes -> Add volume). Sobrevivem à remoção da stack, então a
+  # sessão do TikTok não se perde se a stack for recriada.
+  tiktok-bridge-tiktok-data:
+    external: true
+  tiktok-bridge-ponte-data:
+    external: true
+
+networks:
+  tiktok-net:
+  minha_rede:
+    external: true
+    name: minha_rede
