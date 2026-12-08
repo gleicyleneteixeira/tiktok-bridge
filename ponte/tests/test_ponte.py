@@ -497,5 +497,447 @@ class TestSmoke(unittest.TestCase):
             chatwoot_server.server_close()
 
 
+# ---------------------------------------------------------------------------
+# Cadastro automático da caixa (POST /register-inbox)
+# ---------------------------------------------------------------------------
+
+
+def _post_json(port, path, payload, token=None, raw=None):
+    import urllib.error
+    import urllib.request
+
+    body = raw if raw is not None else json.dumps(payload).encode()
+    headers = {"Content-Type": "application/json"}
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}", data=body, method="POST", headers=headers
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
+class TestRegisterInbox(unittest.TestCase):
+    def _start_server(self, **overrides):
+        overrides.setdefault("BRIDGE_STATUS_TOKEN", "token-status-teste")
+        overrides.setdefault("BRIDGE_HOST", "127.0.0.1")
+        port = _free_port()
+        overrides.setdefault("BRIDGE_PORT", str(port))
+        service, store, _, _ = _service(**overrides)
+        http_server = BridgeHTTPServer(service.config, service).build_server()
+        threading.Thread(target=http_server.serve_forever, daemon=True).start()
+        self.addCleanup(http_server.shutdown)
+        self.addCleanup(http_server.server_close)
+        return service, store, port
+
+    def test_cadastro_ok(self):
+        service, store, port = self._start_server()
+        status, body = _post_json(
+            port,
+            "/register-inbox",
+            {
+                "identifier": "LITE123",
+                "secret": "segredo-lite",
+                "webhook_url": "https://ponte.exemplo/webhook/chatwoot",
+                "inbox_name": "TikTok Lite",
+            },
+            token="token-status-teste",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"ok": True})
+        registered = store.registered_inbox()
+        self.assertEqual(registered["identifier"], "LITE123")
+        self.assertEqual(registered["secret"], "segredo-lite")
+        self.assertEqual(registered["webhook_url"], "https://ponte.exemplo/webhook/chatwoot")
+        self.assertEqual(registered["inbox_name"], "TikTok Lite")
+
+    def test_sem_token_rejeitado(self):
+        _, _, port = self._start_server()
+        status, body = _post_json(
+            port, "/register-inbox", {"identifier": "LITE123", "secret": "s"}
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(body, {"error": "unauthorized"})
+
+    def test_token_errado_rejeitado(self):
+        _, _, port = self._start_server()
+        status, body = _post_json(
+            port,
+            "/register-inbox",
+            {"identifier": "LITE123", "secret": "s"},
+            token="token-errado",
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(body, {"error": "unauthorized"})
+
+    def test_endpoint_desativado_sem_token_configurado(self):
+        service, store, port = self._start_server(BRIDGE_STATUS_TOKEN="")
+        status, body = _post_json(
+            port,
+            "/register-inbox",
+            {"identifier": "LITE123", "secret": "s"},
+            token="qualquer",
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(body, {"error": "unauthorized"})
+        self.assertIsNone(store.registered_inbox())
+
+    def test_json_invalido(self):
+        _, _, port = self._start_server()
+        status, body = _post_json(
+            port, "/register-inbox", None, token="token-status-teste", raw=b"nao-json"
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(body, {"error": "invalid_json"})
+
+    def test_campos_faltando(self):
+        _, _, port = self._start_server()
+        status, body = _post_json(
+            port, "/register-inbox", {"identifier": "LITE123"}, token="token-status-teste"
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(body, {"error": "missing_fields"})
+
+    def test_config_sobe_sem_identifier_e_secret(self):
+        config = Config(
+            {
+                "TIKSOCKET_TOKEN": "token-teste",
+                "CHATWOOT_URL": "http://127.0.0.1:9",
+                "BRIDGE_DATA_DIR": tempfile.mkdtemp(),
+            }
+        )
+        self.assertEqual(config.chatwoot_inbox_identifier, "")
+        self.assertEqual(config.chatwoot_webhook_secret, "")
+
+    def test_env_tem_precedencia_sobre_cadastro(self):
+        service, _, _, _ = _service()
+        service.register_inbox("REGISTRADO", "segredo-registrado")
+        self.assertEqual(service.effective_inbox_identifier(), "TESTE")
+        self.assertEqual(service.effective_webhook_secret(), "segredo-teste")
+
+    def test_dm_usa_a_caixa_cadastrada(self):
+        service, store, tiktok, chatwoot = _service(
+            CHATWOOT_INBOX_IDENTIFIER="", CHATWOOT_WEBHOOK_SECRET=""
+        )
+        chatwoot.ensure_conversation.return_value = 7
+        chatwoot.create_message.return_value = {"id": 99}
+        chat = {"id": "0:1:2:3", "name": "Maria"}
+        message = {"id": "m200", "kind": "text", "text": "Oi", "from_me": False}
+        # Sem caixa: aguarda, sem chamar o Chatwoot e sem marcar entregue.
+        service.handle_dm_message(chat, message)
+        chatwoot.ensure_contact.assert_not_called()
+        self.assertFalse(store.was_delivered("dm", "m200"))
+        # Depois do cadastro: a mesma DM é entregue.
+        service.register_inbox("LITE123", "segredo-lite")
+        self.assertEqual(service.effective_inbox_identifier(), "LITE123")
+        service.handle_dm_message(chat, message)
+        chatwoot.ensure_contact.assert_called_once()
+        self.assertTrue(store.was_delivered("dm", "m200"))
+
+    def test_alerta_desconexao_sem_caixa_nao_quebra(self):
+        service, _, _, chatwoot = _service(
+            CHATWOOT_INBOX_IDENTIFIER="", CHATWOOT_WEBHOOK_SECRET=""
+        )
+        service._disconnect_alert()
+        chatwoot.ensure_contact.assert_not_called()
+        self.assertTrue(service._disconnect_alert_sent)
+
+    def test_cliente_chatwoot_resolve_identifier_dinamico(self):
+        client = ChatwootClient("http://x", lambda: "DINAMICO")
+        self.assertEqual(client._url("/contacts"), "http://x/public/api/v1/inboxes/DINAMICO/contacts")
+        client.set_identifier_source("FIXO")
+        self.assertEqual(client._url("/contacts"), "http://x/public/api/v1/inboxes/FIXO/contacts")
+
+
+# ---------------------------------------------------------------------------
+# Login em JSON para o Chatwoot (GET /login, POST /login/* com JSON,
+# GET /login/screenshot com retry)
+# ---------------------------------------------------------------------------
+
+
+def _http(method, port, path, body=None, headers=None):
+    """Pedido HTTP sem seguir redirect (para conferir o 303 do formulário)."""
+    import http.client
+
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.request(method, path, body=body, headers=headers or {})
+    resp = conn.getresponse()
+    data = resp.read()
+    result_headers = dict(resp.getheaders())
+    status = resp.status
+    conn.close()
+    return status, result_headers, data
+
+
+class TestLoginJson(unittest.TestCase):
+    TOKEN = "token-status-teste"
+
+    def _start_server(self, login_view=None, login_error=None):
+        port = _free_port()
+        service, _, tiktok, _ = _service(
+            BRIDGE_STATUS_TOKEN=self.TOKEN,
+            BRIDGE_HOST="127.0.0.1",
+            BRIDGE_PORT=str(port),
+        )
+        if login_error is not None:
+            tiktok.login_state.side_effect = Exception(login_error)
+        else:
+            tiktok.login_state.return_value = login_view or {
+                "state": "qr",
+                "status": "waiting_for_scan",
+                "profile": {"username": "maria"},
+                "qr": {
+                    "url": "https://exemplo/qr",
+                    "image": "data:image/png;base64,AAA",
+                },
+                "prompt": {
+                    "title": "Verificação",
+                    "lines": ["Confirme que é você"],
+                    "buttons": [],
+                    "needs_code": False,
+                    "captcha": False,
+                    "has_screenshot": False,
+                },
+            }
+        http_server = BridgeHTTPServer(service.config, service).build_server()
+        threading.Thread(target=http_server.serve_forever, daemon=True).start()
+        self.addCleanup(http_server.shutdown)
+        self.addCleanup(http_server.server_close)
+        return service, tiktok, port
+
+    def _get_json(self, port, path, token=True):
+        headers = {}
+        if token:
+            headers["Authorization"] = f"Bearer {self.TOKEN}"
+        status, _, data = _http("GET", port, path, headers=headers)
+        return status, json.loads(data)
+
+    def _post_json_body(self, port, path, payload, token=True):
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {self.TOKEN}"
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        status, _, data = _http("POST", port, path, body=body, headers=headers)
+        return status, json.loads(data)
+
+    def test_get_login_devolve_state_qr_prompt(self):
+        _, _, port = self._start_server()
+        status, body = self._get_json(port, f"/login?token={self.TOKEN}", token=False)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["state"], "qr")
+        self.assertEqual(body["status"], "waiting_for_scan")
+        self.assertEqual(body["profile"], {"username": "maria"})
+        self.assertEqual(body["qr"]["url"], "https://exemplo/qr")
+        self.assertTrue(body["qr"]["image"].startswith("data:image/png;base64,"))
+        self.assertEqual(body["prompt"]["title"], "Verificação")
+        self.assertNotIn("error", body)
+
+    def test_get_login_aceita_bearer(self):
+        _, _, port = self._start_server()
+        status, body = self._get_json(port, "/login")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["state"], "qr")
+
+    def test_get_login_sem_token_rejeitado(self):
+        _, _, port = self._start_server()
+        status, body = self._get_json(port, "/login", token=False)
+        self.assertEqual(status, 401)
+        self.assertEqual(body, {"error": "unauthorized"})
+
+    def test_get_login_token_errado_rejeitado(self):
+        _, _, port = self._start_server()
+        status, _, data = _http(
+            "GET",
+            port,
+            "/login",
+            headers={"Authorization": "Bearer token-errado"},
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(json.loads(data), {"error": "unauthorized"})
+
+    def test_get_login_inclui_erro_do_tiksocket(self):
+        _, _, port = self._start_server(login_error="TikSocket fora do ar")
+        status, body = self._get_json(port, "/login")
+        self.assertEqual(status, 200)
+        self.assertIn("TikSocket fora do ar", body["error"])
+        self.assertEqual(body["qr"], {})
+        self.assertEqual(body["prompt"], {})
+
+    def _verify_view(self):
+        # Verificação real por código de 6 dígitos por e-mail: o TikSocket
+        # não marca needs_code nesse caso; o estado "verify" é o sinal.
+        return {
+            "state": "verify",
+            "status": "waiting_for_code",
+            "profile": {},
+            "qr": {},
+            "prompt": {
+                "title": "Verificação",
+                "lines": ["Confirme que é você"],
+                "buttons": [],
+                "needs_code": False,
+                "captcha": False,
+                "has_screenshot": False,
+            },
+        }
+
+    def test_get_login_verify_deriva_needs_code(self):
+        _, _, port = self._start_server(login_view=self._verify_view())
+        status, body = self._get_json(port, "/login")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["state"], "verify")
+        self.assertTrue(body["prompt"]["needs_code"])
+
+    def test_get_login_qr_nao_deriva_needs_code(self):
+        _, _, port = self._start_server()
+        status, body = self._get_json(port, "/login")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["state"], "qr")
+        self.assertFalse(body["prompt"]["needs_code"])
+
+    def test_pagina_status_verify_mostra_campo_codigo(self):
+        _, _, port = self._start_server(login_view=self._verify_view())
+        status, _, data = _http(
+            "GET", port, f"/?token={self.TOKEN}", headers={}
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(b"/login/code", data)
+        self.assertIn(b'name="code"', data)
+
+    def test_pagina_status_qr_nao_mostra_campo_codigo(self):
+        _, _, port = self._start_server()
+        status, _, data = _http(
+            "GET", port, f"/?token={self.TOKEN}", headers={}
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"/login/code", data)
+
+    def test_post_qr_json(self):
+        _, tiktok, port = self._start_server()
+        status, body = self._post_json_body(port, "/login/qr", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"ok": True})
+        tiktok.request_qr.assert_called_once_with()
+
+    def test_post_code_json(self):
+        _, tiktok, port = self._start_server()
+        status, body = self._post_json_body(port, "/login/code", {"code": "123456"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"ok": True})
+        tiktok.submit_code.assert_called_once_with("123456")
+
+    def test_post_code_json_sem_codigo(self):
+        _, tiktok, port = self._start_server()
+        status, body = self._post_json_body(port, "/login/code", {})
+        self.assertEqual(status, 400)
+        self.assertEqual(body, {"error": "missing_code"})
+        tiktok.submit_code.assert_not_called()
+        status, body = self._post_json_body(port, "/login/code", {"code": "   "})
+        self.assertEqual(status, 400)
+        self.assertEqual(body, {"error": "missing_code"})
+
+    def test_post_tap_json_com_arraste(self):
+        _, tiktok, port = self._start_server()
+        status, body = self._post_json_body(
+            port, "/login/tap", {"x": 0.3, "y": 0.5, "x2": 0.7, "y2": 0.5}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"ok": True})
+        tiktok.tap.assert_called_once_with(0.3, 0.5, 0.7, 0.5)
+
+    def test_post_tap_json_so_toque(self):
+        _, tiktok, port = self._start_server()
+        status, body = self._post_json_body(port, "/login/tap", {"x": 0.3, "y": 0.5})
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"ok": True})
+        tiktok.tap.assert_called_once_with(0.3, 0.5)
+
+    def test_post_tap_json_numero_invalido(self):
+        _, tiktok, port = self._start_server()
+        status, body = self._post_json_body(port, "/login/tap", {"x": "abc", "y": 0.5})
+        self.assertEqual(status, 400)
+        self.assertEqual(body, {"error": "invalid_numbers"})
+        tiktok.tap.assert_not_called()
+
+    def test_post_json_falha_no_tiksocket_da_502(self):
+        _, tiktok, port = self._start_server()
+        tiktok.request_qr.side_effect = Exception("TikSocket 500: Server got itself in trouble")
+        status, body = self._post_json_body(port, "/login/qr", {})
+        self.assertEqual(status, 502)
+        self.assertIn("Server got itself in trouble", body["error"])
+
+    def test_post_form_qr_mantem_redirect(self):
+        _, tiktok, port = self._start_server()
+        status, headers, _ = _http(
+            "POST",
+            port,
+            f"/login/qr?token={self.TOKEN}",
+            body=b"",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("Location"), f"/?token={self.TOKEN}")
+        tiktok.request_qr.assert_called_once_with()
+
+    def test_post_form_code_mantem_redirect(self):
+        _, tiktok, port = self._start_server()
+        status, headers, _ = _http(
+            "POST",
+            port,
+            f"/login/code?token={self.TOKEN}",
+            body=b"code=123456",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("Location"), f"/?token={self.TOKEN}")
+        tiktok.submit_code.assert_called_once_with("123456")
+
+    def test_screenshot_falha_transitoria_tenta_de_novo_e_funciona(self):
+        _, tiktok, port = self._start_server()
+        tiktok.puzzle_screenshot.side_effect = [
+            Exception("TikSocket 500: Server got itself in trouble"),
+            b"\xff\xd8\xff\xe0fake-jpeg",
+        ]
+        status, headers, data = _http(
+            "GET",
+            port,
+            "/login/screenshot",
+            headers={"Authorization": f"Bearer {self.TOKEN}"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "image/jpeg")
+        self.assertEqual(data, b"\xff\xd8\xff\xe0fake-jpeg")
+        self.assertEqual(tiktok.puzzle_screenshot.call_count, 2)
+
+    def test_screenshot_falha_persistente_da_502(self):
+        _, tiktok, port = self._start_server()
+        tiktok.puzzle_screenshot.side_effect = Exception(
+            "TikSocket 500: Server got itself in trouble"
+        )
+        status, _, data = _http(
+            "GET",
+            port,
+            "/login/screenshot",
+            headers={"Authorization": f"Bearer {self.TOKEN}"},
+        )
+        self.assertEqual(status, 502)
+        body = json.loads(data)
+        self.assertTrue(
+            body["error"].startswith("screenshot_unavailable: "),
+            f"erro sem o prefixo estável: {body}",
+        )
+        self.assertIn("Server got itself in trouble", body["error"])
+        self.assertEqual(tiktok.puzzle_screenshot.call_count, 2)
+
+    def test_screenshot_sem_token_rejeitado(self):
+        _, _, port = self._start_server()
+        status, _, data = _http("GET", port, "/login/screenshot")
+        self.assertEqual(status, 401)
+        self.assertEqual(json.loads(data), {"error": "unauthorized"})
+
+
 if __name__ == "__main__":
     unittest.main()
