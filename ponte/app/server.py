@@ -363,7 +363,8 @@ class BridgeHTTPServer:
 
 def render_status_page(service, view, token_suffix):
     """Página simples, pensada para abrir no celular (é por ela que o QR é
-    escaneado). Sem JavaScript, sem dependência externa."""
+    escaneado). Só um pequeno script para atualizar sozinha a cada 15 s,
+    sem dependência externa."""
     state = _esc(view.get("state") or service.connection)
     status = _esc(view.get("status") or "")
     profile = view.get("profile") or {}
@@ -485,5 +486,16 @@ ul {{ padding-left: 1.2em; }}
 <h2>Últimos eventos</h2>
 <ul class="log">{lines or "<li>Nada ainda.</li>"}</ul>
 <p><a href="/{token_suffix}">Atualizar</a></p>
+<script>
+// A página atualiza sozinha a cada 15 s para acompanhar o login sem
+// precisar tocar em "Atualizar". Não recarrega enquanto algo estiver
+// sendo digitado (campo do código ou coordenadas do quebra-cabeça):
+// recarregar no meio da digitação apagaria o que foi digitado.
+setInterval(function () {{
+  var el = document.activeElement;
+  if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) return;
+  window.location.reload();
+}}, 15000);
+</script>
 </body>
 </html>"""
