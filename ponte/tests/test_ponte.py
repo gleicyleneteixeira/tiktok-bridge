@@ -815,6 +815,19 @@ class TestLoginJson(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertNotIn(b"/login/code", data)
 
+    def test_pagina_status_atualiza_sozinha(self):
+        # A página recarrega sozinha a cada 15 s, mas não enquanto algo
+        # estiver sendo digitado (campo do código ou coordenadas).
+        _, _, port = self._start_server()
+        status, _, data = _http(
+            "GET", port, f"/?token={self.TOKEN}", headers={}
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(b"setInterval", data)
+        self.assertIn(b"15000", data)
+        self.assertIn(b"document.activeElement", data)
+        self.assertIn(b"Atualizar", data)
+
     def test_post_qr_json(self):
         _, tiktok, port = self._start_server()
         status, body = self._post_json_body(port, "/login/qr", {})
