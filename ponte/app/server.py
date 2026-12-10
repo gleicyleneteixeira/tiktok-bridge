@@ -261,7 +261,7 @@ class BridgeHTTPServer:
                                 return
                             service.tiktok.tap(*coords)
                         elif path == "/login/qr":
-                            service.tiktok.request_qr()
+                            service.request_qr()
                     except Exception as exc:  # noqa: BLE001
                         self._send_json(502, {"error": str(exc)})
                         return
@@ -283,7 +283,7 @@ class BridgeHTTPServer:
                         else:
                             service.tiktok.tap(x, y)
                     elif path == "/login/qr":
-                        service.tiktok.request_qr()
+                        service.request_qr()
                 except Exception as exc:  # noqa: BLE001
                     self._send(502, f"<h1>Erro</h1><p>{_esc(exc)}</p>")
                     return
