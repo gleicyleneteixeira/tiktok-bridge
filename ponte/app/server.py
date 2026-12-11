@@ -7,8 +7,6 @@ Rotas:
 - GET  /login/screenshot  -> foto do quebra-cabeça (via TikSocket)
 - POST /login/code        -> envia o código de verificação ao TikTok
 - POST /login/tap         -> arrasta no quebra-cabeça (coordenadas 0 a 1)
-- POST /login/press       -> clica um botão do TikTok pelo número
-  (Email, Next... — sem coordenadas, não erra quando o modal muda de lugar)
 - POST /login/qr          -> pede um QR novo
 - POST /webhook/chatwoot  -> recebe message_created do Chatwoot
 - POST /register-inbox    -> cadastro automático da caixa TikTok Lite
@@ -135,7 +133,7 @@ class BridgeHTTPServer:
                 if parsed.path == "/register-inbox":
                     self._handle_register_inbox()
                     return
-                if parsed.path in ("/login/code", "/login/tap", "/login/press", "/login/qr"):
+                if parsed.path in ("/login/code", "/login/tap", "/login/qr"):
                     self._handle_login_action(parsed.path)
                     return
                 self._send_json(404, {"error": "not_found"})
@@ -262,15 +260,8 @@ class BridgeHTTPServer:
                                 self._send_json(400, {"error": "invalid_numbers"})
                                 return
                             service.tiktok.tap(*coords)
-                        elif path == "/login/press":
-                            try:
-                                index = int(payload.get("index"))
-                            except (TypeError, ValueError):
-                                self._send_json(400, {"error": "invalid_index"})
-                                return
-                            service.tiktok.press(index)
                         elif path == "/login/qr":
-                            service.request_qr()
+                            service.tiktok.request_qr()
                     except Exception as exc:  # noqa: BLE001
                         self._send_json(502, {"error": str(exc)})
                         return
@@ -291,10 +282,8 @@ class BridgeHTTPServer:
                             service.tiktok.tap(x, y, float(x2_raw), float(y2_raw or "0.5"))
                         else:
                             service.tiktok.tap(x, y)
-                    elif path == "/login/press":
-                        service.tiktok.press(int((form.get("index") or ["0"])[0]))
                     elif path == "/login/qr":
-                        service.request_qr()
+                        service.tiktok.request_qr()
                 except Exception as exc:  # noqa: BLE001
                     self._send(502, f"<h1>Erro</h1><p>{_esc(exc)}</p>")
                     return
@@ -374,8 +363,7 @@ class BridgeHTTPServer:
 
 def render_status_page(service, view, token_suffix):
     """Página simples, pensada para abrir no celular (é por ela que o QR é
-    escaneado). Não atualiza sozinha: só muda quando tocar em "Atualizar"
-    ou recarregar a página, sem dependência externa."""
+    escaneado). Sem JavaScript, sem dependência externa."""
     state = _esc(view.get("state") or service.connection)
     status = _esc(view.get("status") or "")
     profile = view.get("profile") or {}
@@ -416,26 +404,13 @@ def render_status_page(service, view, token_suffix):
     if prompt:
         title = _esc(prompt.get("title") or "Verificação do TikTok")
         lines = "".join(f"<li>{_esc(line)}</li>" for line in prompt.get("lines") or [])
-        # Os botões do TikTok viram botões de verdade na página: cada um
-        # clica pelo número que o TikSocket detectou (sem coordenadas, não
-        # erra quando o modal muda de lugar). O número vem no 'i' de cada
-        # botão; sem ele, vale a posição na lista.
-        buttons_html = ""
-        for pos, button in enumerate(prompt.get("buttons") or []):
-            label = button.get("label") or button.get("text") or ""
-            if not label:
-                continue
-            idx = button.get("i")
-            if idx is None:
-                idx = pos
-            buttons_html += (
-                '<form method="post" action="/login/press' + token_suffix + '" style="display:inline;">'
-                f'<input type="hidden" name="index" value="{int(idx)}">'
-                f'<button type="submit">{_esc(label)}</button></form> '
-            )
+        buttons = "".join(
+            f"<li>{_esc(button.get('label') or button.get('text') or '')}</li>"
+            for button in prompt.get("buttons") or []
+        )
         prompt_html = f"<h2>{title}</h2><ul>{lines}</ul>"
-        if buttons_html:
-            prompt_html += f"<p>Botões: </p><p>{buttons_html}</p>"
+        if buttons:
+            prompt_html += f"<p>Botões: </p><ul>{buttons}</ul>"
         # O campo de código aparece sempre em estado "verify": o TikSocket
         # nem sempre marca needs_code (ex.: código de 6 dígitos por
         # e-mail), e o código é o caminho real da verificação.
