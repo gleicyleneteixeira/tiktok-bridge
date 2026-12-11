@@ -24,9 +24,6 @@ import uuid
 from collections import deque
 
 COMMENT_MAX_CHARS = 150
-# Tempo que o QR escaneado fica valendo na tela antes de a ponte aceitar
-# um novo do TikSocket (o evento "qr" invalida antes, se chegar).
-QR_CACHE_SECONDS = 90
 STATUS_SOURCE_ID = "tiktok-status"
 
 _FRIENDLY_ERRORS = {
@@ -60,8 +57,6 @@ class BridgeService:
         }
         self.recent_lines = deque(maxlen=100)
         self.last_qr = None
-        self.last_qr_at = None
-        self._qr_new_available = False
         self.last_prompt = None
         self._stop = threading.Event()
         self._my_username = None
@@ -162,9 +157,6 @@ class BridgeService:
             return
         if event == "qr":
             self.connection = "qr"
-            # O TikSocket gerou um QR novo: o guardado deixa de valer e
-            # a próxima tela mostra o novo.
-            self._qr_new_available = True
             self.note("TikTok pediu novo login por QR — veja a página de status")
             return
         if event == "qr.status":
@@ -294,7 +286,7 @@ class BridgeService:
         while not self._stop.is_set():
             try:
                 self.poll_comments()
-            except Exception as exc:  # noqa: BLE001 - tenta de novo no próximo poll
+            except Exception as exc:  # noqa: BLE001
                 self.note(f"Falha no poll de comentários: {exc}")
             self._stop.wait(self.config.comment_poll_seconds)
 
@@ -570,60 +562,25 @@ class BridgeService:
 
     # -- página de status ---------------------------------------------------
 
-    def request_qr(self):
-        """Pede um QR novo ao TikSocket e invalida o guardado, para a
-        próxima tela mostrar o novo (botão "Gerar outro QR")."""
-        result = self.tiktok.request_qr()
-        self.last_qr = None
-        self.last_qr_at = None
-        self._qr_new_available = True
-        return result
-
     def login_display(self):
-        """Estado atual do login para a página de status.
-
-        O QR fica guardado e é mostrado sempre igual até expirar: cada
-        consulta ao TikSocket pode devolver um QR novo, e sem esse
-        cache o QR da tela trocava a cada atualização da página (ou a
-        cada 3 s, pelo painel do Chatwoot), sem dar tempo de escanear.
-        O QR guardado só é trocado quando o TikSocket avisa que gerou
-        um novo (evento "qr"), quando ele passa de QR_CACHE_SECONDS, ou
-        quando alguém pede outro QR ("Gerar outro QR").
-        """
+        """Estado atual do login para a página de status."""
         try:
             view = self.tiktok.login_state()
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc), "qr": self.last_qr, "prompt": self.last_prompt}
         if not isinstance(view, dict):
             return {"error": "resposta inesperada do TikSocket", "qr": self.last_qr}
+        if view.get("qr"):
+            self.last_qr = view.get("qr")
         if view.get("prompt"):
             self.last_prompt = view.get("prompt")
         state = str(view.get("state") or "")
         if state == "open":
             self.connection = "aberto"
-            self.last_qr = None
-            self.last_qr_at = None
-            self._qr_new_available = False
         elif state == "qr":
             self.connection = "qr"
-            now = time.time()
-            qr_fresh = (
-                self.last_qr is not None
-                and self.last_qr_at is not None
-                and not self._qr_new_available
-                and now - self.last_qr_at < QR_CACHE_SECONDS
-            )
-            if qr_fresh:
-                view["qr"] = self.last_qr
-            elif view.get("qr"):
-                self.last_qr = view.get("qr")
-                self.last_qr_at = now
-                self._qr_new_available = False
         elif state == "verify":
             self.connection = "verificacao"
-            self.last_qr = None
-            self.last_qr_at = None
-            self._qr_new_available = False
         view.setdefault("qr", self.last_qr)
         view.setdefault("prompt", self.last_prompt)
         return view
