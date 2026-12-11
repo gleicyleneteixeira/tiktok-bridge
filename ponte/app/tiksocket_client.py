@@ -115,6 +115,12 @@ class TikSocketClient:
             payload["y2"] = y2
         return self._request("POST", self._account_path("/login/tap"), payload)
 
+    def press(self, index):
+        # Clica um botão do TikTok pelo número (0, 1, 2...) que o próprio
+        # TikSocket detecta na tela — sem coordenadas, não erra o alvo
+        # quando o modal muda de lugar.
+        return self._request("POST", self._account_path("/login/press"), {"index": int(index)})
+
     def puzzle_screenshot(self):
         return self._request("GET", self._account_path("/login/screenshot"), raw=True)
 
