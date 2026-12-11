@@ -5,6 +5,7 @@ Rotas:
 - GET  /                  -> página de status (QR, verificação, contadores, log)
 - GET  /login             -> estado do login em JSON (para o Chatwoot)
 - GET  /login/screenshot  -> foto do quebra-cabeça (via TikSocket)
+- POST /login/email       -> toca na opção "Email" e pede o código por email
 - POST /login/code        -> envia o código de verificação ao TikTok
 - POST /login/tap         -> arrasta no quebra-cabeça (coordenadas 0 a 1)
 - POST /login/press       -> clica um botão do TikTok pelo número
@@ -135,7 +136,7 @@ class BridgeHTTPServer:
                 if parsed.path == "/register-inbox":
                     self._handle_register_inbox()
                     return
-                if parsed.path in ("/login/code", "/login/tap", "/login/press", "/login/qr"):
+                if parsed.path in ("/login/code", "/login/tap", "/login/press", "/login/qr", "/login/email"):
                     self._handle_login_action(parsed.path)
                     return
                 self._send_json(404, {"error": "not_found"})
@@ -271,6 +272,8 @@ class BridgeHTTPServer:
                             service.tiktok.press(index)
                         elif path == "/login/qr":
                             service.request_new_qr()
+                        elif path == "/login/email":
+                            service.tap_email_option()
                     except Exception as exc:  # noqa: BLE001
                         self._send_json(502, {"error": str(exc)})
                         return
@@ -295,6 +298,8 @@ class BridgeHTTPServer:
                         service.tiktok.press(int((form.get("index") or ["0"])[0]))
                     elif path == "/login/qr":
                         service.request_new_qr()
+                    elif path == "/login/email":
+                        service.tap_email_option()
                 except Exception as exc:  # noqa: BLE001
                     self._send(502, f"<h1>Erro</h1><p>{_esc(exc)}</p>")
                     return
@@ -435,16 +440,25 @@ def render_status_page(service, view, token_suffix):
         prompt_html = f"<h2>{title}</h2><ul>{lines}</ul>"
         if buttons_html:
             prompt_html += f"<p>Botões: </p><p>{buttons_html}</p>"
-        # O campo de código aparece sempre em estado "verify": o TikSocket
-        # nem sempre marca needs_code (ex.: código de 6 dígitos por
-        # e-mail), e o código é o caminho real da verificação.
-        if state in ("verify", "verificacao") or prompt.get("needs_code"):
-            prompt_html += (
-                '<form method="post" action="/login/code' + token_suffix + '">'
-                '<label>Código recebido por SMS ou e-mail: '
-                '<input name="code" inputmode="numeric" autocomplete="one-time-code"></label> '
-                '<button type="submit">Enviar código</button></form>'
-            )
+        # Botão para pedir o código por email: toca na opção "Email" da
+        # janela de verificação (pelo número quando o TikTok lista os
+        # botões, por coordenada quando não lista). Fica acima da caixa
+        # do código, para o fluxo ser: clicar aqui, receber o código,
+        # digitar na caixa abaixo e enviar.
+        prompt_html += (
+            '<form method="post" action="/login/email' + token_suffix + '">
+            '<button type="submit">Enviar código por email</button></form>'
+        )
+        # O campo de código aparece sempre que há um prompt de verificação:
+        # o estado do TikSocket pode atrasar em relação à tela real do
+        # TikTok (a tela de código já pode estar aberta enquanto o estado
+        # ainda diz "qr") — e sem o campo não há como enviar o código.
+        prompt_html += (
+            '<form method="post" action="/login/code' + token_suffix + '">
+            '<label>Código recebido por SMS ou e-mail: '
+            '<input name="code" inputmode="numeric" autocomplete="one-time-code"></label> '
+            '<button type="submit">Enviar código</button></form>'
+        )
         if prompt.get("captcha") or prompt.get("has_screenshot"):
             prompt_html += (
                 '<p>Quebra-cabeça: arraste a peça até o buraco. Veja a foto e informe '
