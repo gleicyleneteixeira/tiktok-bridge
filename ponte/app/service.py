@@ -25,6 +25,11 @@ from collections import deque
 
 COMMENT_MAX_CHARS = 150
 STATUS_SOURCE_ID = "tiktok-status"
+# O QR segurado por este tempo: cada consulta ao TikSocket pode devolver
+# um QR novo e a página ficaria trocando o código na tela, sem tempo de
+# escanear. Só troca antes disso se o TikTok disser que expirou, se um
+# evento de QR novo chegar ou se pedir outro QR no botão.
+QR_CACHE_SECONDS = 90
 
 _FRIENDLY_ERRORS = {
     "request_pending": "a pessoa ainda não aceitou sua mensagem (só dá para mandar 1 mensagem até ela aceitar)",
@@ -58,6 +63,8 @@ class BridgeService:
         self.recent_lines = deque(maxlen=100)
         self.last_qr = None
         self.last_prompt = None
+        self._qr_cache = None
+        self._qr_cache_at = 0.0      
         self._stop = threading.Event()
         self._my_username = None
         self._disconnect_alert_sent = False
@@ -581,6 +588,28 @@ class BridgeService:
             self.connection = "qr"
         elif state == "verify":
             self.connection = "verificacao"
+        if state == "qr":
+            # Segura o mesmo QR por QR_CACHE_SECONDS: cada consulta ao
+            # TikSocket pode devolver um QR novo e a página ficaria
+            # trocando o código na tela, sem tempo de escanear.
+            now = time.time()
+            fresh_qr = view.get("qr") or {}
+            if self._qr_cache and now - self._qr_cache_at < QR_CACHE_SECONDS:
+                view["qr"] = self._qr_cache
+                self.last_qr = self._qr_cache
+            elif fresh_qr.get("image"):
+                self._qr_cache = fresh_qr
+                self._qr_cache_at = now
+        else:
+            self._qr_cache = None
+            self._qr_cache_at = 0.0
         view.setdefault("qr", self.last_qr)
         view.setdefault("prompt", self.last_prompt)
         return view
+
+    def request_new_qr(self):
+        """Pede um QR novo ao TikSocket e limpa o QR segurado, para a
+        página mostrar o novo na próxima consulta."""
+        self._qr_cache = None
+        self._qr_cache_at = 0.0
+        return self.tiktok.request_qr()      
