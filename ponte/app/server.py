@@ -446,7 +446,7 @@ def render_status_page(service, view, token_suffix):
         # do código, para o fluxo ser: clicar aqui, receber o código,
         # digitar na caixa abaixo e enviar.
         prompt_html += (
-            '<form method="post" action="/login/email' + token_suffix + '">
+            '<form method="post" action="/login/email' + token_suffix + '">'
             '<button type="submit">Enviar código por email</button></form>'
         )
         # O campo de código aparece sempre que há um prompt de verificação:
@@ -454,7 +454,7 @@ def render_status_page(service, view, token_suffix):
         # TikTok (a tela de código já pode estar aberta enquanto o estado
         # ainda diz "qr") — e sem o campo não há como enviar o código.
         prompt_html += (
-            '<form method="post" action="/login/code' + token_suffix + '">
+            '<form method="post" action="/login/code' + token_suffix + '">'
             '<label>Código recebido por SMS ou e-mail: '
             '<input name="code" inputmode="numeric" autocomplete="one-time-code"></label> '
             '<button type="submit">Enviar código</button></form>'
