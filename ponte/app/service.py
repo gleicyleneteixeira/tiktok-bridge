@@ -607,6 +607,22 @@ class BridgeService:
         view.setdefault("prompt", self.last_prompt)
         return view
 
+    def tap_email_option(self):
+        """Toca na opção "Email" da janela de verificação do TikTok, para
+        ele enviar o código por email. Quando o TikTok lista os botões,
+        clica o Email pelo número (não erra quando o modal muda de lugar);
+        quando não lista — o caso comum nessa janela — toca na posição
+        onde o Email aparece (0.50, 0.55, a mesma do painel do Chatwoot)."""
+        view = self.login_display()
+        prompt = view.get("prompt") or {}
+        for pos, button in enumerate(prompt.get("buttons") or []):
+            label = str(button.get("label") or "").strip().lower()
+            if "email" in label:
+                index = button.get("i")
+                self.tiktok.press(int(index) if index is not None else pos)
+                return
+        self.tiktok.tap(0.5, 0.55)
+
     def request_new_qr(self):
         """Pede um QR novo ao TikSocket e limpa o QR segurado, para a
         página mostrar o novo na próxima consulta."""
